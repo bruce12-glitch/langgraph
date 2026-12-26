@@ -26,7 +26,7 @@ from langgraph._internal._constants import NULL_TASK_ID
 from langgraph.channels.last_value import LastValue
 from langgraph.graph import END, START, StateGraph
 from langgraph.pregel import NodeBuilder, Pregel
-from langgraph.types import Command, Durability, Send, StateSnapshot, interrupt
+from langgraph.types import Command, Durability, Send, interrupt
 
 pytestmark = pytest.mark.anyio
 
@@ -536,7 +536,7 @@ def _build_subgraph_parent(
 def test_get_state_subgraph_in_step_plus_one_after_failed_put(
     durability: Durability,
 ) -> None:
-    """`get_state(..., subgraphs=True)` resolves `step + 1` subgraph task state."""
+    """`get_state` reports the next subgraph task without exposing a stale checkpoint-derived config."""
     saver = _FailStepMemorySaver(fail_step=1)
     graph, calls = _build_subgraph_parent(saver, is_async=False)
     cfg: RunnableConfig = {"configurable": {"thread_id": f"sub-{durability}"}}
@@ -548,13 +548,13 @@ def test_get_state_subgraph_in_step_plus_one_after_failed_put(
     assert st_no_sub.next == ("sub",)
     assert len(st_no_sub.tasks) == 1
     assert st_no_sub.tasks[0].name == "sub"
-    assert isinstance(st_no_sub.tasks[0].state, dict)
+    assert st_no_sub.tasks[0].state is None
 
     st_with_sub = graph.get_state(cfg, subgraphs=True)
     assert st_with_sub.next == ("sub",)
     assert len(st_with_sub.tasks) == 1
     assert st_with_sub.tasks[0].name == "sub"
-    assert isinstance(st_with_sub.tasks[0].state, StateSnapshot)
+    assert st_with_sub.tasks[0].state is None
 
     res = graph.invoke(None, cfg, durability=durability)
     assert res == {"log": ["a", "a", "sub"]}
@@ -569,7 +569,7 @@ def test_get_state_subgraph_in_step_plus_one_after_failed_put(
 async def test_aget_state_subgraph_in_step_plus_one_after_failed_aput(
     durability: Durability,
 ) -> None:
-    """`aget_state(..., subgraphs=True)` resolves `step + 1` subgraph task state."""
+    """`aget_state` reports the next subgraph task without exposing a stale checkpoint-derived config."""
     saver = _FailStepMemorySaver(fail_step=1)
     graph, calls = _build_subgraph_parent(saver, is_async=True)
     cfg: RunnableConfig = {"configurable": {"thread_id": f"asub-{durability}"}}
@@ -577,11 +577,17 @@ async def test_aget_state_subgraph_in_step_plus_one_after_failed_aput(
     with pytest.raises(OSError, match="put failed"):
         await graph.ainvoke({"log": []}, cfg, durability=durability)
 
+    st_no_sub = await graph.aget_state(cfg, subgraphs=False)
+    assert st_no_sub.next == ("sub",)
+    assert len(st_no_sub.tasks) == 1
+    assert st_no_sub.tasks[0].name == "sub"
+    assert st_no_sub.tasks[0].state is None
+
     st_with_sub = await graph.aget_state(cfg, subgraphs=True)
     assert st_with_sub.next == ("sub",)
     assert len(st_with_sub.tasks) == 1
     assert st_with_sub.tasks[0].name == "sub"
-    assert isinstance(st_with_sub.tasks[0].state, StateSnapshot)
+    assert st_with_sub.tasks[0].state is None
 
     res = await graph.ainvoke(None, cfg, durability=durability)
     assert res == {"log": ["a", "a", "sub"]}
@@ -771,3 +777,147 @@ async def test_aget_state_combined_command_update_and_cached_dict_immutability()
     assert set(st2.next) == {"b", "c"}
     assert {t.name for t in st2.tasks} == {"b", "c"}
     assert latest2.checkpoint == before2
+
+
+def test_get_state_preserves_error_when_conditional_edge_raises() -> None:
+    """When a node writes output and its conditional edge raises, do not advance away the error."""
+
+    class State(TypedDict):
+        val: int
+
+    def a(state: State) -> dict[str, int]:
+        return {"val": state["val"] + 1}
+
+    def route(state: Any) -> str:
+        raise RuntimeError("router boom")
+
+    saver = InMemorySaver()
+    graph = (
+        StateGraph(State)
+        .add_node("a", a)
+        .add_node("b", lambda state: {"val": state["val"] + 10})
+        .add_edge(START, "a")
+        .add_conditional_edges("a", route, {"b": "b"})
+        .add_edge("b", END)
+        .compile(checkpointer=saver)
+    )
+    cfg: RunnableConfig = {"configurable": {"thread_id": "err-router-sync"}}
+
+    with pytest.raises(RuntimeError, match="router boom"):
+        graph.invoke({"val": 1}, cfg)
+
+    st = graph.get_state(cfg)
+    assert st.next == ()
+    assert len(st.tasks) == 1
+    assert st.tasks[0].name == "a"
+    assert st.tasks[0].error is not None
+    assert "router boom" in str(st.tasks[0].error)
+
+
+async def test_aget_state_preserves_error_when_conditional_edge_raises() -> None:
+    """Async: when a node writes output and its conditional edge raises, do not advance away the error."""
+
+    class State(TypedDict):
+        val: int
+
+    async def a(state: State) -> dict[str, int]:
+        return {"val": state["val"] + 1}
+
+    def route(state: Any) -> str:
+        raise RuntimeError("async router boom")
+
+    saver = InMemorySaver()
+    graph = (
+        StateGraph(State)
+        .add_node("a", a)
+        .add_node("b", lambda state: {"val": state["val"] + 10})
+        .add_edge(START, "a")
+        .add_conditional_edges("a", route, {"b": "b"})
+        .add_edge("b", END)
+        .compile(checkpointer=saver)
+    )
+    cfg: RunnableConfig = {"configurable": {"thread_id": "err-router-async"}}
+
+    with pytest.raises(RuntimeError, match="async router boom"):
+        await graph.ainvoke({"val": 1}, cfg)
+
+    st = await graph.aget_state(cfg)
+    assert st.next == ()
+    assert len(st.tasks) == 1
+    assert st.tasks[0].name == "a"
+    assert st.tasks[0].error is not None
+    assert "async router boom" in str(st.tasks[0].error)
+
+
+def test_get_state_does_not_expose_stale_subgraph_config_after_failed_put() -> None:
+    """When advancing after a failed `put`, do not advertise a subgraph config derived from the old checkpoint ID."""
+
+    class State(TypedDict):
+        val: int
+
+    sub = (
+        StateGraph(State)
+        .add_node("inner", lambda state: {"val": state["val"] + 10})
+        .add_edge(START, "inner")
+        .add_edge("inner", END)
+        .compile()
+    )
+
+    saver = _DictCachingFailStepSaver(fail_step=1)
+    graph = (
+        StateGraph(State)
+        .add_node("a", lambda state: {"val": state["val"] + 1})
+        .add_node("sub", sub)
+        .add_edge(START, "a")
+        .add_edge("a", "sub")
+        .add_edge("sub", END)
+        .compile(checkpointer=saver)
+    )
+    cfg: RunnableConfig = {"configurable": {"thread_id": "sub-stale-sync"}}
+
+    with pytest.raises(OSError, match="put failed"):
+        graph.invoke({"val": 1}, cfg, durability="sync")
+
+    for recurse in (False, True):
+        st = graph.get_state(cfg, subgraphs=recurse)
+        assert st.next == ("sub",)
+        assert [t.name for t in st.tasks] == ["sub"]
+        assert st.tasks[0].state is None
+
+
+async def test_aget_state_does_not_expose_stale_subgraph_config_after_failed_put() -> (
+    None
+):
+    """Async: when advancing after a failed `put`, do not advertise a subgraph config derived from the old checkpoint ID."""
+
+    class State(TypedDict):
+        val: int
+
+    sub = (
+        StateGraph(State)
+        .add_node("inner", lambda state: {"val": state["val"] + 10})
+        .add_edge(START, "inner")
+        .add_edge("inner", END)
+        .compile()
+    )
+
+    saver = _DictCachingFailStepSaver(fail_step=1)
+    graph = (
+        StateGraph(State)
+        .add_node("a", lambda state: {"val": state["val"] + 1})
+        .add_node("sub", sub)
+        .add_edge(START, "a")
+        .add_edge("a", "sub")
+        .add_edge("sub", END)
+        .compile(checkpointer=saver)
+    )
+    cfg: RunnableConfig = {"configurable": {"thread_id": "sub-stale-async"}}
+
+    with pytest.raises(OSError, match="put failed"):
+        await graph.ainvoke({"val": 1}, cfg, durability="sync")
+
+    for recurse in (False, True):
+        st = await graph.aget_state(cfg, subgraphs=recurse)
+        assert st.next == ("sub",)
+        assert [t.name for t in st.tasks] == ["sub"]
+        assert st.tasks[0].state is None

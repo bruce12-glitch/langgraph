@@ -1319,10 +1319,15 @@ class Pregel(
         null_updated_channels: set[str] = set()
         step_updated_channels: set[str] = set()
         if live and saved.pending_writes:
-            for tid, status in read_task_statuses(saved.pending_writes).items():
+            statuses = read_task_statuses(saved.pending_writes)
+            for tid, status in statuses.items():
                 if tid in next_tasks:
                     next_tasks[tid].writes.extend(status.output)
-            advancing = bool(next_tasks) and all(t.writes for t in next_tasks.values())
+            advancing = (
+                bool(next_tasks)
+                and all(t.writes for t in next_tasks.values())
+                and all(status.error is None for status in statuses.values())
+            )
         next_version = saver.get_next_version if advancing else None
         if null_writes := [
             w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
@@ -1361,38 +1366,39 @@ class Pregel(
                     trigger_to_nodes=self.trigger_to_nodes,
                     updated_channels=updated_channels,
                 )
-        # get the subgraphs
-        subgraphs = dict(self.get_subgraphs())
-        parent_ns = saved.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
+        # get the subgraphs (skip when advancing because task IDs use the old checkpoint ID)
         task_states: dict[str, RunnableConfig | StateSnapshot] = {}
-        for task in next_tasks.values():
-            if task.name not in subgraphs:
-                continue
-            # assemble checkpoint_ns for this task
-            task_ns = f"{task.name}{NS_END}{task.id}"
-            if parent_ns:
-                task_ns = f"{parent_ns}{NS_SEP}{task_ns}"
-            if not recurse:
-                # set config as signal that subgraph checkpoints exist
-                config = {
-                    CONF: {
-                        "thread_id": saved.config[CONF]["thread_id"],
-                        CONFIG_KEY_CHECKPOINT_NS: task_ns,
+        if not advancing:
+            subgraphs = dict(self.get_subgraphs())
+            parent_ns = saved.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
+            for task in next_tasks.values():
+                if task.name not in subgraphs:
+                    continue
+                # assemble checkpoint_ns for this task
+                task_ns = f"{task.name}{NS_END}{task.id}"
+                if parent_ns:
+                    task_ns = f"{parent_ns}{NS_SEP}{task_ns}"
+                if not recurse:
+                    # set config as signal that subgraph checkpoints exist
+                    config = {
+                        CONF: {
+                            "thread_id": saved.config[CONF]["thread_id"],
+                            CONFIG_KEY_CHECKPOINT_NS: task_ns,
+                        }
                     }
-                }
-                task_states[task.id] = config
-            else:
-                # get the state of the subgraph
-                config = {
-                    CONF: {
-                        CONFIG_KEY_CHECKPOINTER: saver,
-                        "thread_id": saved.config[CONF]["thread_id"],
-                        CONFIG_KEY_CHECKPOINT_NS: task_ns,
+                    task_states[task.id] = config
+                else:
+                    # get the state of the subgraph
+                    config = {
+                        CONF: {
+                            CONFIG_KEY_CHECKPOINTER: saver,
+                            "thread_id": saved.config[CONF]["thread_id"],
+                            CONFIG_KEY_CHECKPOINT_NS: task_ns,
+                        }
                     }
-                }
-                task_states[task.id] = subgraphs[task.name].get_state(
-                    config, subgraphs=True
-                )
+                    task_states[task.id] = subgraphs[task.name].get_state(
+                        config, subgraphs=True
+                    )
         snapshot_pending_writes = None if advancing else saved.pending_writes
         tasks_with_writes = tasks_w_writes(
             next_tasks.values(),
@@ -1478,10 +1484,15 @@ class Pregel(
         null_updated_channels: set[str] = set()
         step_updated_channels: set[str] = set()
         if live and saved.pending_writes:
-            for tid, status in read_task_statuses(saved.pending_writes).items():
+            statuses = read_task_statuses(saved.pending_writes)
+            for tid, status in statuses.items():
                 if tid in next_tasks:
                     next_tasks[tid].writes.extend(status.output)
-            advancing = bool(next_tasks) and all(t.writes for t in next_tasks.values())
+            advancing = (
+                bool(next_tasks)
+                and all(t.writes for t in next_tasks.values())
+                and all(status.error is None for status in statuses.values())
+            )
         next_version = saver.get_next_version if advancing else None
         if null_writes := [
             w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
@@ -1520,38 +1531,39 @@ class Pregel(
                     trigger_to_nodes=self.trigger_to_nodes,
                     updated_channels=updated_channels,
                 )
-        # get the subgraphs
-        subgraphs = {n: g async for n, g in self.aget_subgraphs()}
-        parent_ns = saved.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
+        # get the subgraphs (skip when advancing because task IDs use the old checkpoint ID)
         task_states: dict[str, RunnableConfig | StateSnapshot] = {}
-        for task in next_tasks.values():
-            if task.name not in subgraphs:
-                continue
-            # assemble checkpoint_ns for this task
-            task_ns = f"{task.name}{NS_END}{task.id}"
-            if parent_ns:
-                task_ns = f"{parent_ns}{NS_SEP}{task_ns}"
-            if not recurse:
-                # set config as signal that subgraph checkpoints exist
-                config = {
-                    CONF: {
-                        "thread_id": saved.config[CONF]["thread_id"],
-                        CONFIG_KEY_CHECKPOINT_NS: task_ns,
+        if not advancing:
+            subgraphs = {n: g async for n, g in self.aget_subgraphs()}
+            parent_ns = saved.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
+            for task in next_tasks.values():
+                if task.name not in subgraphs:
+                    continue
+                # assemble checkpoint_ns for this task
+                task_ns = f"{task.name}{NS_END}{task.id}"
+                if parent_ns:
+                    task_ns = f"{parent_ns}{NS_SEP}{task_ns}"
+                if not recurse:
+                    # set config as signal that subgraph checkpoints exist
+                    config = {
+                        CONF: {
+                            "thread_id": saved.config[CONF]["thread_id"],
+                            CONFIG_KEY_CHECKPOINT_NS: task_ns,
+                        }
                     }
-                }
-                task_states[task.id] = config
-            else:
-                # get the state of the subgraph
-                config = {
-                    CONF: {
-                        CONFIG_KEY_CHECKPOINTER: saver,
-                        "thread_id": saved.config[CONF]["thread_id"],
-                        CONFIG_KEY_CHECKPOINT_NS: task_ns,
+                    task_states[task.id] = config
+                else:
+                    # get the state of the subgraph
+                    config = {
+                        CONF: {
+                            CONFIG_KEY_CHECKPOINTER: saver,
+                            "thread_id": saved.config[CONF]["thread_id"],
+                            CONFIG_KEY_CHECKPOINT_NS: task_ns,
+                        }
                     }
-                }
-                task_states[task.id] = await subgraphs[task.name].aget_state(
-                    config, subgraphs=True
-                )
+                    task_states[task.id] = await subgraphs[task.name].aget_state(
+                        config, subgraphs=True
+                    )
 
         snapshot_pending_writes = None if advancing else saved.pending_writes
         tasks_with_writes = tasks_w_writes(
