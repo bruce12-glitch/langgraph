@@ -1501,6 +1501,82 @@ async def test_step_timeout_on_ainvoke_and_astream_error_message() -> None:
     assert cancelled_runs == 2
 
 
+async def test_step_timeout_preserved_when_streamed_tasks_finish_late() -> None:
+    """Expired `step_timeout` must still raise even if late tasks finish while consumer pauses."""
+    slow_finished = asyncio.Event()
+
+    class State(TypedDict):
+        value: Annotated[list[str], operator.add]
+
+    async def fast(_: State) -> dict[str, list[str]]:
+        return {"value": ["fast"]}
+
+    async def slow(_: State) -> dict[str, list[str]]:
+        await asyncio.sleep(0.15)
+        slow_finished.set()
+        return {"value": ["slow"]}
+
+    builder = StateGraph(State)
+    builder.add_node(fast)
+    builder.add_node(slow)
+    builder.set_conditional_entry_point(lambda _: ["fast", "slow"])
+    graph = builder.compile()
+    graph.step_timeout = 0.08
+
+    paused = False
+    with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+        async for update in graph.astream({"value": []}, stream_mode="updates"):
+            if not paused and "fast" in update:
+                paused = True
+                # Pause long enough for `slow` to finish after the step deadline
+                await asyncio.wait_for(slow_finished.wait(), timeout=2.0)
+                await asyncio.sleep(0.05)
+    assert paused
+    assert slow_finished.is_set()
+
+
+async def test_atick_preserves_timeout_when_task_finishes_during_yield() -> None:
+    """If `wait_for` times out and the task finishes during the subsequent yield, still raise."""
+    loop = asyncio.get_running_loop()
+    created_futures: list[asyncio.Future[Any]] = []
+
+    def plain_future_submit(*args: Any, **kwargs: Any) -> asyncio.Future[Any]:
+        fut: asyncio.Future[Any] = loop.create_future()
+        created_futures.append(fut)
+        return fut
+
+    async def noop(_: Any) -> None:
+        return None
+
+    async def noop_schedule(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    task = _make_runner_task(noop, name="late", task_id="late-1")
+    runner = PregelRunner(
+        submit=weakref.ref(plain_future_submit),
+        put_writes=weakref.ref(_noop_put_writes),
+    )
+
+    yield_count = 0
+    with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+        async for _ in runner.atick(
+            [task],
+            reraise=True,
+            timeout=0.03,
+            retry_policy=(),
+            schedule_task=noop_schedule,
+        ):
+            yield_count += 1
+            if yield_count == 2:
+                # Complete the task after wait_for expired but before _panic_or_proceed runs
+                assert len(created_futures) == 1
+                created_futures[0].set_result(None)
+                await asyncio.sleep(0)
+
+    assert yield_count == 2
+    assert created_futures[0].done() and not created_futures[0].cancelled()
+
+
 async def test_cancel_graph_astream(async_checkpointer: BaseCheckpointSaver) -> None:
     class State(TypedDict):
         value: Annotated[int, operator.add]

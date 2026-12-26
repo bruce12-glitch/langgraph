@@ -491,6 +491,7 @@ class PregelRunner:
         # each task is independent from all other concurrent tasks
         # yield updates/debug output as each task finishes
         end_time = timeout + loop.time() if timeout else None
+        timed_out = False
         handled_futures: set[asyncio.Future[Any]] = set()
         while len(futures) > (1 if get_waiter is not None else 0):
             done, inflight = await asyncio.wait(
@@ -499,6 +500,7 @@ class PregelRunner:
                 timeout=(max(0, end_time - loop.time()) if end_time else None),
             )
             if not done:
+                timed_out = True
                 break  # timed out
             done_for_stop: set[asyncio.Future[Any]] = set()
             for fut in done:
@@ -563,7 +565,7 @@ class PregelRunner:
                 timeout=(max(0, end_time - loop.time()) if end_time else None),
             )
         except TimeoutError:
-            pass
+            timed_out = True
         # give control back to the caller
         yield
         # cancel waiter task(s) before _panic_or_proceed so inflight task futures stay detectable
@@ -579,6 +581,8 @@ class PregelRunner:
                 handled_exception_ids=self._handled_exception_ids,
                 handled_futures=handled_futures,
             )
+            if timed_out:
+                raise TimeoutError("Timed out")
         except Exception as exc:
             if tb := exc.__traceback__:
                 while tb.tb_next is not None and any(
